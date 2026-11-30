@@ -20,6 +20,21 @@
 - 事项与备注搜索、定位高亮
 - JSON 导入与导出
 - 数据仅保存在本机，无需登录
+- 本机 Agent 控制通道：在程序运行时，允许同一台电脑上的 Agent 通过命令行查询和操作提醒
+
+## 本机 Agent 控制
+
+程序启动后，运行 `tools/jishi-control.ps1`。它通过本机端口调用程序，不直接修改提醒数据文件；程序不用联网，也不需要在程序里配置 AI 密钥。示例：
+
+```powershell
+powershell -File tools/jishi-control.ps1 -Action list -ArgumentsJson '{"status":"pending"}'
+powershell -File tools/jishi-control.ps1 -Action create -ArgumentsJson '{"title":"取快递","dueAt":"2026-12-01T19:00:00+08:00"}'
+powershell -File tools/jishi-control.ps1 -Action snooze -ArgumentsJson '{"id":"提醒ID","dueAt":"2026-12-01T20:00:00+08:00"}'
+```
+
+参数复杂时可将 JSON 对象写入 UTF-8 文件并使用 `-InputFile 路径`。支持 `list`、`get`、`create`、`update`、`delete`、`complete`、`disable`、`reopen`、`snooze`、`active`、`show_main`、`collapse_all`、`expand_all`、`get_settings`、`set_setting`。删除须传入 `confirm: true`；创建过期提醒须传入 `allowPast: true`。`set_setting` 当前支持 `defaultSnooze`、`collapseMinutes`、`popupPosition`、`popupAlwaysOnTop`。时间必须是带时区的 ISO 8601 格式。每次只按唯一 ID 修改一条，避免同名事项被误操作。
+
+本机控制令牌保存在当前用户应用数据目录的 `agent-control.json` 中，程序每次启动都会更换。请勿将该文件、提醒数据或包含令牌的命令输出上传到仓库。只有能在本机运行命令的 Agent 才能使用此接口；仅在网页对话里的 Agent 无法直接连接本机。
 
 ## 项目结构
 

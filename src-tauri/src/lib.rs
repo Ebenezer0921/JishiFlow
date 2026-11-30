@@ -10,13 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
+    menu::{CheckMenuItemBuilder, MenuBuilder, MenuItem, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
 mod popup_layout;
+mod agent_control;
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
@@ -114,6 +115,8 @@ struct RuntimeState {
     active: Mutex<HashMap<String, ActivePopup>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     collapsed_until: Mutex<Option<Instant>>,
+    collapsed_reminders: Mutex<Vec<Reminder>>,
+    expand_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 fn default_tomorrow_time() -> String { "09:00".into() }
@@ -257,6 +260,10 @@ fn same_popup_group(item: &ActivePopup, anchor: &str, area: [i32; 4]) -> bool {
     !item.moved_by_user && item.anchor == anchor && item.area == area
 }
 
+fn should_reflow_for_window_event(is_resize: bool, moved_by_user: bool, size_changed: bool, area_changed: bool) -> bool {
+    is_resize && !moved_by_user && (size_changed || area_changed)
+}
+
 fn next_popup_slot(active: &HashMap<String, ActivePopup>, anchor: &str, area: [i32; 4]) -> usize {
     active.values().filter(|item| item.anchor == anchor && item.area == area)
         .map(|item| item.slot + 1).max().unwrap_or(0)
@@ -315,13 +322,17 @@ fn reflow_all_popups(app: &AppHandle, settings: &Settings, reset_manual: bool) {
 }
 
 fn show_popup(app: &AppHandle, reminder: Reminder) -> Result<(), String> {
+    show_popup_with_layout(app, reminder, true)
+}
+
+fn show_popup_with_layout(app: &AppHandle, reminder: Reminder, show_now: bool) -> Result<(), String> {
     if !reminder.id.starts_with("__preview__") && !reminder.id.starts_with("__test__")
         && app.state::<RuntimeState>().collapsed_until.lock().map(|until| until.is_some_and(|value| value > Instant::now())).unwrap_or(false) {
         return Ok(());
     }
     let label = popup_label(&reminder);
     if let Some(window) = app.get_webview_window(&label) {
-        show_popup_without_activation(&window)?;
+        if show_now { show_popup_without_activation(&window)?; }
         return Ok(());
     }
     let state = load_from_disk(app);
@@ -361,8 +372,10 @@ fn show_popup(app: &AppHandle, reminder: Reminder) -> Result<(), String> {
             if let Some(item) = active.get_mut(&label) { item.width=size.width as i32;item.height=size.height as i32; }
         }
     }
-    reflow_popup_group(app, &anchor, area);
-    show_popup_without_activation(&window)?;
+    if show_now {
+        reflow_popup_group(app, &anchor, area);
+        show_popup_without_activation(&window)?;
+    }
     Ok(())
 }
 
@@ -377,12 +390,50 @@ fn show_popup_without_activation(window: &WebviewWindow) -> Result<(), String> {
 }
 
 fn collapse_all_popups(app: &AppHandle) -> Result<(), String> {
+    let reminders = app.state::<RuntimeState>().active.lock().map_err(|error| error.to_string())?
+        .values().map(|item| item.reminder.clone()).collect::<Vec<_>>();
+    if reminders.is_empty() { return Ok(()); }
     let minutes = load_from_disk(app).settings.collapse_minutes;
     let until = Instant::now() + Duration::from_secs((minutes as u64) * 60);
     *app.state::<RuntimeState>().collapsed_until.lock().map_err(|error| error.to_string())? = Some(until);
+    *app.state::<RuntimeState>().collapsed_reminders.lock().map_err(|error| error.to_string())? = reminders;
+    set_expand_menu_enabled(app, true);
     let labels = app.state::<RuntimeState>().active.lock().map_err(|error| error.to_string())?
         .keys().cloned().collect::<Vec<_>>();
     for label in labels { hide_popup(app, &label); }
+    Ok(())
+}
+
+fn set_expand_menu_enabled(app: &AppHandle, enabled: bool) {
+    if let Ok(item) = app.state::<RuntimeState>().expand_item.lock() {
+        if let Some(item) = item.as_ref() { let _ = item.set_enabled(enabled); }
+    }
+}
+
+fn restorable_collapsed(reminders: &[Reminder], saved: &[Reminder], now: DateTime<Utc>) -> Vec<Reminder> {
+    reminders.iter().filter_map(|original| saved.iter().find(|item| {
+        item.id == original.id && item.due_at == original.due_at && item.status == "pending"
+            && DateTime::parse_from_rfc3339(&item.due_at).map(|due| due.with_timezone(&Utc) <= now).unwrap_or(false)
+    }).cloned()).collect()
+}
+
+fn take_collapsed_for_expansion(runtime: &RuntimeState) -> Result<Vec<Reminder>, String> {
+    let reminders = std::mem::take(&mut *runtime.collapsed_reminders.lock().map_err(|error| error.to_string())?);
+    *runtime.collapsed_until.lock().map_err(|error| error.to_string())? = None;
+    Ok(reminders)
+}
+
+fn expand_collapsed_popups(app: &AppHandle) -> Result<(), String> {
+    let reminders = take_collapsed_for_expansion(&app.state::<RuntimeState>())?;
+    set_expand_menu_enabled(app, false);
+    let saved = load_from_disk(app);
+    let restored = restorable_collapsed(&reminders, &saved.reminders, Utc::now());
+    let labels = restored.iter().map(popup_label).collect::<Vec<_>>();
+    for reminder in restored { show_popup_with_layout(app, reminder, false)?; }
+    reflow_all_popups(app, &saved.settings, false);
+    for label in labels {
+        if let Some(window) = app.get_webview_window(&label) { show_popup_without_activation(&window)?; }
+    }
     Ok(())
 }
 
@@ -528,6 +579,49 @@ fn clamp_popup_position(position: PhysicalPosition<i32>, width: u32, height: u32
 #[cfg(test)]
 mod popup_layout_tests {
     use super::*;
+
+    #[test]
+    fn collapsed_batch_restores_only_current_pending_reminders() {
+        let now = Utc::now();
+        let due = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        let item = Reminder { id: "one".into(), title: "original".into(), note: String::new(), image_data: String::new(), priority: String::new(),
+            due_at: due, status: "pending".into(), completed_at: None };
+        let collapsed = vec![item.clone()];
+        let mut current = item.clone(); current.title = "edited".into();
+        let restored = restorable_collapsed(&collapsed, &[current.clone()], now);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].title, "edited");
+        current.status = "done".into();
+        assert!(restorable_collapsed(&collapsed, &[current.clone()], now).is_empty());
+        current.status = "pending".into(); current.due_at = (now + chrono::Duration::hours(1)).to_rfc3339();
+        assert!(restorable_collapsed(&collapsed, &[current], now).is_empty());
+        assert!(restorable_collapsed(&collapsed, &[], now).is_empty());
+    }
+
+    #[test]
+    fn expanding_clears_timer_and_consumes_batch_once() {
+        let runtime = RuntimeState::default();
+        let reminder = Reminder { id: "one".into(), title: "test".into(), note: String::new(), image_data: String::new(), priority: String::new(),
+            due_at: Utc::now().to_rfc3339(), status: "pending".into(), completed_at: None };
+        *runtime.collapsed_reminders.lock().unwrap() = vec![reminder];
+        *runtime.collapsed_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(take_collapsed_for_expansion(&runtime).unwrap().len(), 1);
+        assert!(runtime.collapsed_until.lock().unwrap().is_none());
+        assert!(take_collapsed_for_expansion(&runtime).unwrap().is_empty());
+    }
+
+    #[test]
+    fn moving_a_card_never_reflows_other_cards() {
+        for moved_by_user in [false, true] {
+            for _ in 0..5 {
+                assert!(!should_reflow_for_window_event(false, moved_by_user, false, false));
+                assert!(!should_reflow_for_window_event(false, moved_by_user, false, true));
+                assert!(!should_reflow_for_window_event(false, moved_by_user, true, false));
+            }
+        }
+        assert!(!should_reflow_for_window_event(true, true, true, false));
+        assert!(should_reflow_for_window_event(true, false, true, false));
+    }
 
     fn fixture(anchor: &str, area: [i32; 4], slot: usize) -> ActivePopup {
         ActivePopup { reminder: Reminder { id: "layout-test".into(), title: "test".into(), note: String::new(),
@@ -717,7 +811,8 @@ fn popup_start_drag(app: AppHandle, window: WebviewWindow) -> Result<(), String>
         if let Some(previous)=previous { if let Ok(mut active)=app.state::<RuntimeState>().active.lock() { active.insert(window.label().into(),previous); } }
         return Err(error.to_string());
     }
-    if let Some(previous)=previous { reflow_popup_group(&app,&previous.anchor,previous.area); }
+    // A manual card keeps its former automatic slot vacant until a card is dismissed.
+    // Reflowing here makes every other card jump as soon as the drag begins.
     Ok(())
 }
 
@@ -725,6 +820,9 @@ fn dispatch_due_reminders(app: &AppHandle) {
         if let Ok(mut collapsed) = app.state::<RuntimeState>().collapsed_until.lock() {
             if collapsed.is_some_and(|until| until > Instant::now()) { return; }
             *collapsed = None;
+        }
+        if let Ok(mut reminders) = app.state::<RuntimeState>().collapsed_reminders.lock() {
+            if !reminders.is_empty() { reminders.clear(); set_expand_menu_enabled(app, false); }
         }
         let state = load_from_disk(app);
         let now = Utc::now();
@@ -772,10 +870,12 @@ pub fn run() {
             }
             let open_item = MenuItemBuilder::with_id("open", "打开及时提醒").build(app)?;
             let collapse_item = MenuItemBuilder::with_id("collapse_all", "收起全部提醒（按设置时间）").build(app)?;
+            let expand_item = MenuItemBuilder::with_id("expand_all", "展开通知").enabled(false).build(app)?;
+            *app.state::<RuntimeState>().expand_item.lock().map_err(|error| std::io::Error::other(error.to_string()))? = Some(expand_item.clone());
             let enabled = app.autolaunch().is_enabled().unwrap_or(false);
             let autostart_item = CheckMenuItemBuilder::with_id("autostart", "开机自动启动").checked(enabled).build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "退出").build(app)?;
-            let menu = MenuBuilder::new(app).items(&[&open_item, &collapse_item, &autostart_item, &quit_item]).build()?;
+            let menu = MenuBuilder::new(app).items(&[&open_item, &collapse_item, &expand_item, &autostart_item, &quit_item]).build()?;
             let autostart_for_menu = autostart_item.clone();
             TrayIconBuilder::new()
                 .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
@@ -785,6 +885,7 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => show_main(app),
                     "collapse_all" => { let _ = collapse_all_popups(app); }
+                    "expand_all" => { let _ = expand_collapsed_popups(app); }
                     "autostart" => {
                         if autostart_for_menu.is_checked().unwrap_or(false) { let _ = app.autolaunch().enable(); }
                         else { let _ = app.autolaunch().disable(); }
@@ -801,6 +902,7 @@ pub fn run() {
                 })
                 .build(app)?;
             start_scheduler(app.handle().clone());
+            agent_control::start(app.handle().clone())?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -815,6 +917,7 @@ pub fn run() {
                     let removed=app.state::<RuntimeState>().active.lock().ok().and_then(|mut active|active.remove(window.label()));
                     if let Some(item)=removed { reflow_popup_group(app,&item.anchor,item.area); }
                 } else if matches!(event,tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) {
+                    let is_resize = matches!(event, tauri::WindowEvent::Resized(_));
                     if let Some(webview)=app.get_webview_window(window.label()) {
                         let previous=app.state::<RuntimeState>().active.lock().ok().and_then(|active|active.get(window.label()).cloned());
                         if let Some(previous)=previous {
@@ -829,7 +932,7 @@ pub fn run() {
                                     item.area=area;
                                 }
                             }
-                            if !previous.moved_by_user && (changed || area!=previous.area) {
+                            if should_reflow_for_window_event(is_resize, previous.moved_by_user, changed, area!=previous.area) {
                                 if area!=previous.area { reflow_popup_group(app,&previous.anchor,previous.area); }
                                 reflow_popup_group(app,&previous.anchor,area);
                             }

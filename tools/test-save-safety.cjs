@@ -12,7 +12,7 @@ function element(value = '', disabled = false) {
   const classes = new Set(['hidden']);
   return { value, disabled, textContent: '', innerHTML: '',
     classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c), toggle(c, yes) { if (yes) classes.add(c); else classes.delete(c); } },
-    setAttribute() {}, addEventListener() {} };
+    setAttribute() {}, addEventListener() {}, reportValidity() { return true; } };
 }
 function mainContext() {
   const nodes = {}, handlers = {}, controls = [element(), element('', true)], writes = [];

@@ -1,6 +1,7 @@
 let state = { reminders: [], settings: { defaultSnooze: 10, popupSize: 3, textSize: 3, popupFont: "system", popupTransparency: 0, searchScope: "all", searchHighlightSeconds: 3, previewSeconds: 5 } };
 let currentView = "pending";
 let editingId = null;
+let editorComposing = false;
 let batchRows = [];
 let editorImageData = "";
 const editorDraftKey = "jishi-reminder-new-draft-v1";
@@ -301,6 +302,7 @@ function closeImageViewer() {
 }
 function openEditor(item = null) {
   invalidateEditorImage();
+  editorComposing = false;
   const draft = item ? null : readEditorDraft();
   $("#priorityInput").value = item?.priority || "";
   editingId = item?.id || null; $("#editorTitle").textContent = item ? "编辑提醒" : "新建提醒";
@@ -379,8 +381,24 @@ $("#reminderList").addEventListener("click", async (event) => {
     if (!await persist()) return;
   }
 });
+function shouldSubmitEditorOnEnter(event, editing, composing, busy) {
+  return !!editing && !busy && event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !composing && !event.target.closest("button");
+}
+$("#reminderForm").addEventListener("compositionstart", () => { editorComposing = true; });
+$("#reminderForm").addEventListener("compositionend", () => { setTimeout(() => { editorComposing = false; }, 0); });
+$("#reminderForm").addEventListener("keydown", (event) => {
+  if (!editingId || event.key !== "Enter") return;
+  if (event.isComposing || event.keyCode === 229 || editorComposing) return;
+  if (event.shiftKey && event.target === $("#noteInput")) return;
+  if (event.shiftKey) { event.preventDefault(); return; }
+  if (!shouldSubmitEditorOnEnter(event, editingId, editorComposing, saveBusy || imageBusy)) return;
+  event.preventDefault();
+  $("#reminderForm").requestSubmit();
+});
 $("#reminderForm").addEventListener("submit", async (event) => {
-  event.preventDefault(); if (saveBusy || imageBusy) return; const record = { title: $("#titleInput").value.trim(), note: $("#noteInput").value.trim(), imageData: editorImageData, priority: $("#priorityInput").value, dueAt: new Date($("#dueInput").value).toISOString() };
+  event.preventDefault(); if (saveBusy || imageBusy || (editingId && editorComposing)) return;
+  if (!$("#reminderForm").reportValidity()) return;
+  const record = { title: $("#titleInput").value.trim(), note: $("#noteInput").value.trim(), imageData: editorImageData, priority: $("#priorityInput").value, dueAt: new Date($("#dueInput").value).toISOString() };
   if (!record.title) return; if (editingId) Object.assign(state.reminders.find((item) => item.id === editingId), record); else state.reminders.push({ id: crypto.randomUUID(), ...record, status: "pending" });
   currentView = "pending"; if (!await persist()) return; closeDialog("editor"); if (!editingId) localStorage.removeItem(editorDraftKey);
 });
