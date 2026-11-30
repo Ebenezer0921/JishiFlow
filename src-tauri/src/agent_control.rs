@@ -187,7 +187,7 @@ fn execute(app: &AppHandle, request: &Value) -> Result<Value, String> {
                 "popupAlwaysOnTop" => state.settings.popup_always_on_top = value.as_bool().ok_or("置顶值须为布尔值")?,
                 _ => return Err("此设置不支持 Agent 修改".into()),
             }
-            let saved = state_save(app.clone(), state)?;
+            let saved = save_state(app.clone(), state)?;
             serde_json::to_value(saved.settings).map_err(|e| e.to_string())
         }
         _ => Err("未知操作".into()),

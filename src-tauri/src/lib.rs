@@ -18,6 +18,7 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 mod popup_layout;
 mod agent_control;
+mod single_popup;
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
@@ -46,6 +47,10 @@ struct Reminder {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
+    #[serde(default = "default_popup_display_mode")]
+    popup_display_mode: String,
+    #[serde(default)]
+    popup_order: Vec<String>,
     #[serde(default = "default_snooze")]
     default_snooze: i64,
     #[serde(default = "default_position")]
@@ -86,7 +91,7 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { default_snooze: default_snooze(), popup_position: default_position(), popup_overflow: default_popup_overflow(), popup_size: default_popup_size(), text_size: default_text_size(), popup_font: default_popup_font(), popup_transparency: 0, search_scope: default_search_scope(), search_highlight_seconds: default_search_highlight_seconds(), preview_seconds: default_preview_seconds(), tomorrow_reminder_time: default_tomorrow_time(), popup_gap: default_popup_gap(), popup_margin: default_popup_margin(), collapse_minutes: default_collapse_minutes(), popup_always_on_top: default_popup_always_on_top(), priority_enabled: true, priority_sort: false, priority_palette: String::new() }
+        Self { popup_display_mode: default_popup_display_mode(), popup_order: Vec::new(), default_snooze: default_snooze(), popup_position: default_position(), popup_overflow: default_popup_overflow(), popup_size: default_popup_size(), text_size: default_text_size(), popup_font: default_popup_font(), popup_transparency: 0, search_scope: default_search_scope(), search_highlight_seconds: default_search_highlight_seconds(), preview_seconds: default_preview_seconds(), tomorrow_reminder_time: default_tomorrow_time(), popup_gap: default_popup_gap(), popup_margin: default_popup_margin(), collapse_minutes: default_collapse_minutes(), popup_always_on_top: default_popup_always_on_top(), priority_enabled: true, priority_sort: false, priority_palette: String::new() }
     }
 }
 
@@ -117,9 +122,12 @@ struct RuntimeState {
     collapsed_until: Mutex<Option<Instant>>,
     collapsed_reminders: Mutex<Vec<Reminder>>,
     expand_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    suppressed_destroy: Mutex<std::collections::HashSet<String>>,
+    single_order: Mutex<Vec<String>>,
 }
 
 fn default_tomorrow_time() -> String { "09:00".into() }
+fn default_popup_display_mode() -> String { "multi".into() }
 fn default_popup_gap() -> u16 { 12 }
 fn default_popup_margin() -> u16 { 20 }
 fn default_collapse_minutes() -> i64 { 10 }
@@ -141,6 +149,9 @@ fn default_search_highlight_seconds() -> u8 { 3 }
 fn default_preview_seconds() -> u8 { 5 }
 
 fn sanitize(mut value: PersistedState) -> PersistedState {
+    if !["multi", "single"].contains(&value.settings.popup_display_mode.as_str()) { value.settings.popup_display_mode = default_popup_display_mode(); }
+    let mut seen_order = std::collections::HashSet::new();
+    value.settings.popup_order.retain(|id| !id.is_empty() && seen_order.insert(id.clone()));
     if !["", "muted"].contains(&value.settings.priority_palette.as_str()) { value.settings.priority_palette.clear(); }
     value.settings.popup_gap = value.settings.popup_gap.min(64);
     value.settings.popup_margin = value.settings.popup_margin.min(120);
@@ -173,6 +184,7 @@ fn sanitize(mut value: PersistedState) -> PersistedState {
             reminder.image_data.clear();
         }
     }
+    value.settings.popup_order.retain(|id| value.reminders.iter().any(|item| item.id == *id && item.status == "pending" && DateTime::parse_from_rfc3339(&item.due_at).is_ok_and(|due| due.with_timezone(&Utc) <= Utc::now())));
     value
 }
 
@@ -295,6 +307,7 @@ fn reflow_popup_group(app: &AppHandle, anchor: &str, area: [i32; 4]) {
 }
 
 fn reflow_all_popups(app: &AppHandle, settings: &Settings, reset_manual: bool) {
+    if settings.popup_display_mode == "single" { single_popup::position(app, settings, reset_manual); return; }
     let snapshot = app.state::<RuntimeState>().active.lock().map(|active| active.iter()
         .map(|(label,item)| (label.clone(),item.clone())).collect::<Vec<_>>()).unwrap_or_default();
     let mut updates = Vec::new();
@@ -330,12 +343,20 @@ fn show_popup_with_layout(app: &AppHandle, reminder: Reminder, show_now: bool) -
         && app.state::<RuntimeState>().collapsed_until.lock().map(|until| until.is_some_and(|value| value > Instant::now())).unwrap_or(false) {
         return Ok(());
     }
+    let state = load_from_disk(app);
+    let reminder = if reminder.id.starts_with("__preview__") || reminder.id == "__test__" { reminder } else {
+        let Some(current) = state.reminders.iter().find(|current| current.id == reminder.id && current.due_at == reminder.due_at && current.status == "pending"
+            && DateTime::parse_from_rfc3339(&current.due_at).is_ok_and(|due| due.with_timezone(&Utc) <= Utc::now())) else { return Ok(()); };
+        current.clone()
+    };
+    if state.settings.popup_display_mode == "single" {
+        return single_popup::show(app, reminder, show_now, &state);
+    }
     let label = popup_label(&reminder);
     if let Some(window) = app.get_webview_window(&label) {
         if show_now { show_popup_without_activation(&window)?; }
         return Ok(());
     }
-    let state = load_from_disk(app);
     let scale = popup_scale(state.settings.popup_size);
     let work = work_area();
     let area = [work.left, work.top, work.right, work.bottom];
@@ -434,10 +455,16 @@ fn expand_collapsed_popups(app: &AppHandle) -> Result<(), String> {
     for label in labels {
         if let Some(window) = app.get_webview_window(&label) { show_popup_without_activation(&window)?; }
     }
+    if let Some(window) = app.get_webview_window(single_popup::LABEL) { show_popup_without_activation(&window)?; }
     Ok(())
 }
 
 fn hide_popup(app: &AppHandle, label: &str) {
+    if app.get_webview_window(single_popup::LABEL).is_some() && load_from_disk(app).settings.popup_display_mode == "single" {
+        if let Ok(mut active) = app.state::<RuntimeState>().active.lock() { active.remove(label); }
+        single_popup::refresh(app);
+        return;
+    }
     if let Some(window) = app.get_webview_window(label) { let _ = window.close(); }
     let removed = app.state::<RuntimeState>().active.lock().ok().and_then(|mut active| active.remove(label));
     if let Some(item) = removed { reflow_popup_group(app, &item.anchor, item.area); }
@@ -465,12 +492,25 @@ where F: FnOnce(&mut Reminder) {
 fn state_load(app: AppHandle) -> PersistedState { load_from_disk(&app) }
 
 #[tauri::command]
-fn state_save(app: AppHandle, state: PersistedState) -> Result<PersistedState, String> {
-    let before = load_from_disk(&app).settings;
-    let saved = save_to_disk(&app, state)?;
+async fn state_save(app: AppHandle, state: PersistedState) -> Result<PersistedState, String> { save_state(app, state) }
+
+fn save_state(app: AppHandle, state: PersistedState) -> Result<PersistedState, String> {
+    let before_state = load_from_disk(&app);
+    let before = before_state.settings.clone();
+    let mut incoming = state;
+    incoming.settings.popup_order = before.popup_order.clone();
+    let saved = save_to_disk(&app, incoming)?;
+    if before.popup_display_mode != saved.settings.popup_display_mode {
+        if let Err(error) = single_popup::migrate(&app, &before_state, &saved) {
+            let mut rollback = saved.clone(); rollback.settings = before.clone();
+            save_to_disk(&app, rollback)?;
+            return Err(error);
+        }
+    }
+    single_popup::reconcile(&app, &saved);
     if before.popup_always_on_top != saved.settings.popup_always_on_top {
         let labels = app.state::<RuntimeState>().active.lock().map(|active| active.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
-        for label in labels {
+        for label in labels.into_iter().chain(std::iter::once(single_popup::LABEL.into())) {
             if let Some(window) = app.get_webview_window(&label) {
                 let _ = window.set_always_on_top(saved.settings.popup_always_on_top);
                 let _ = show_popup_without_activation(&window);
@@ -486,12 +526,18 @@ fn state_save(app: AppHandle, state: PersistedState) -> Result<PersistedState, S
 }
 
 #[tauri::command]
-fn popup_get(window: WebviewWindow, runtime: State<'_, RuntimeState>) -> Option<Reminder> {
-    runtime.active.lock().ok().and_then(|active| active.get(window.label()).map(|item| item.reminder.clone()))
+fn popup_get(window: WebviewWindow, runtime: State<'_, RuntimeState>, id: Option<String>) -> Option<Reminder> {
+    runtime.active.lock().ok().and_then(|active| {
+        if window.label() == single_popup::LABEL { active.values().find(|item| Some(&item.reminder.id) == id.as_ref()).map(|item| item.reminder.clone()) }
+        else { active.get(window.label()).map(|item| item.reminder.clone()) }
+    })
 }
 
 #[tauri::command]
-fn popup_close(app: AppHandle, window: WebviewWindow) { dismiss_popup(&app, window.label()); }
+fn popup_close(app: AppHandle, window: WebviewWindow) {
+    if window.label() == single_popup::LABEL { single_popup::dismiss(&app); }
+    else { dismiss_popup(&app, window.label()); }
+}
 
 #[tauri::command]
 fn popup_collapse_all(app: AppHandle) -> Result<(), String> { collapse_all_popups(&app) }
@@ -504,7 +550,8 @@ fn popup_complete(app: AppHandle, window: WebviewWindow, id: String) -> Result<P
             item.completed_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
         })?
     };
-    hide_popup(&app, window.label());
+    if window.label() == single_popup::LABEL { single_popup::remove_id(&app, &id); }
+    else { hide_popup(&app, window.label()); }
     Ok(result)
 }
 
@@ -516,7 +563,8 @@ fn popup_disable(app: AppHandle, window: WebviewWindow, id: String) -> Result<Pe
             item.completed_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
         })?
     };
-    hide_popup(&app, window.label());
+    if window.label() == single_popup::LABEL { single_popup::remove_id(&app, &id); }
+    else { hide_popup(&app, window.label()); }
     Ok(result)
 }
 
@@ -525,17 +573,25 @@ fn popup_snooze(app: AppHandle, window: WebviewWindow, id: String, due_at: Strin
     let result = if id == "__test__" { load_from_disk(&app) } else {
         update_reminder(&app, &id, |item| { item.status = "pending".into(); item.due_at = due_at; item.completed_at = None; })?
     };
-    hide_popup(&app, window.label());
+    if window.label() == single_popup::LABEL { single_popup::remove_id(&app, &id); }
+    else { hide_popup(&app, window.label()); }
     Ok(result)
 }
 
 #[tauri::command]
 fn popup_update(app: AppHandle, window: WebviewWindow, id: String, title: String, note: String, priority: Option<String>) -> Result<PersistedState, String> {
     let priority = priority.map(|value| if ["", "urgent", "medium", "normal"].contains(&value.as_str()) { value } else { String::new() });
+    let result = if id == "__test__" { load_from_disk(&app) } else {
+        update_reminder(&app, &id, |item| { item.title = title.clone(); item.note = note.clone(); if let Some(value) = &priority { item.priority = value.clone(); } })?
+    };
     if let Ok(mut active) = app.state::<RuntimeState>().active.lock() {
-        if let Some(item) = active.get_mut(window.label()) { item.reminder.title = title.clone(); item.reminder.note = note.clone(); if let Some(value) = &priority { item.reminder.priority = value.clone(); } }
+        for item in active.values_mut().filter(|item| item.reminder.id == id) {
+            item.reminder.title = title.clone(); item.reminder.note = note.clone();
+            if let Some(value) = &priority { item.reminder.priority = value.clone(); }
+        }
     }
-    if id == "__test__" { Ok(load_from_disk(&app)) } else { update_reminder(&app, &id, |item| { item.title = title; item.note = note; if let Some(value) = priority { item.priority = value; } }) }
+    if window.label() == single_popup::LABEL { single_popup::refresh(&app); }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -825,6 +881,13 @@ fn dispatch_due_reminders(app: &AppHandle) {
             if !reminders.is_empty() { reminders.clear(); set_expand_menu_enabled(app, false); }
         }
         let state = load_from_disk(app);
+        if state.settings.popup_display_mode == "single" {
+            let reconcile_app = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let current = load_from_disk(&reconcile_app);
+                single_popup::reconcile(&reconcile_app, &current);
+            });
+        }
         let now = Utc::now();
         let now_instant = Instant::now();
         if let Ok(mut cooldowns) = app.state::<RuntimeState>().cooldowns.lock() {
@@ -862,6 +925,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .invoke_handler(tauri::generate_handler![
             state_load, state_save, popup_get, popup_close, popup_collapse_all, popup_complete, popup_disable, popup_snooze,
+            single_popup::single_get, single_popup::single_reorder, single_popup::single_remove_preview,
             popup_update, window_show, popup_test, popup_preview, popup_resize, popup_start_drag, popup_raise
         ])
         .setup(|app| {
@@ -911,9 +975,14 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+            } else if window.label() == single_popup::LABEL {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close(); single_popup::dismiss(window.app_handle());
+                }
             } else if window.label().starts_with("reminder-popup-") {
                 let app=window.app_handle();
                 if matches!(event,tauri::WindowEvent::Destroyed) {
+                    if app.state::<RuntimeState>().suppressed_destroy.lock().map(|mut values| values.remove(window.label())).unwrap_or(false) { return; }
                     let removed=app.state::<RuntimeState>().active.lock().ok().and_then(|mut active|active.remove(window.label()));
                     if let Some(item)=removed { reflow_popup_group(app,&item.anchor,item.area); }
                 } else if matches!(event,tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) {

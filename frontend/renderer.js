@@ -270,6 +270,7 @@ function render() {
   $("#tomorrowReminderTime").value = state.settings.tomorrowReminderTime || "09:00";
   $("#popupGap").value = state.settings.popupGap ?? 12;
   $("#popupMargin").value = state.settings.popupMargin ?? 20;
+  $("#popupDisplayMode").value = state.settings.popupDisplayMode || "multi";
   $("#popupOverflow").value = state.settings.popupOverflow || "smart";
   $("#priorityEnabled").checked = state.settings.priorityEnabled !== false;
   $("#prioritySort").checked = !!state.settings.prioritySort;
@@ -453,3 +454,5 @@ for (const id of ["priorityEnabled","prioritySort"]) $("#"+id).addEventListener(
 $("#priorityPalette").addEventListener("change", async event => { state.settings.priorityPalette = event.target.value; if (!await persist()) return; });
 
 $("#popupOverflow").addEventListener("change", async event => { if (saveBusy) return; state.settings.popupOverflow=event.target.value; await persist(); });
+
+$("#popupDisplayMode").addEventListener("change", async event => { if (saveBusy) { render(); return; } state.settings.popupDisplayMode=event.target.value; await persist(); });

@@ -212,6 +212,10 @@ async function initializePopup() {
     applyAppearance(settings);
     if (!popupEventRevision) syncReminder(latestPopupState?.reminders.find(entry => entry.id === item?.id) || item);
     if (item?.id?.startsWith('__preview__')) startPreviewCountdown(settings.previewSeconds);
+    const embeddedPanel = window.location?.search ? new URLSearchParams(window.location.search).get('panel') : null;
+    if (embeddedPanel) { $('#closeButton').setAttribute('aria-label','返回提醒列表'); $('#closeButton').title='返回提醒列表'; }
+    if (window.parent !== window && embeddedPanel === 'snooze') await openSnooze();
+    if (window.parent !== window && embeddedPanel === 'edit') $('#editButton').click();
     fitPopup();
   } catch (_) {
     $('#popupError').textContent = '读取提醒失败，请关闭后重试。';

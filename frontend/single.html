@@ -1,0 +1,6 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-src 'self'"><title>集中提醒</title><link rel="stylesheet" href="design-tokens.css"><link rel="stylesheet" href="single.css"></head>
+<body><main id="singleMain"><header id="singleHeader"><img src="assets/app-icon.svg" alt="" width="26" height="26"><h1>提醒 <span id="singleCount"></span></h1><button id="singleCollapse">全部收起</button><button id="singleClose" aria-label="暂时关闭全部提醒，1分钟后再次提醒" title="暂时关闭，1分钟后再次提醒">×</button></header><p class="hint">按时间排列；拖动左侧手柄可调整顺序，或聚焦手柄后按 Alt＋↑ / ↓。</p><p id="singleError" role="alert" hidden></p><div id="singleList" role="list" aria-label="当前提醒列表" tabindex="-1"><p>正在读取提醒…</p></div><p id="singleStatus" role="status" aria-live="polite"></p></main>
+<section id="detail" role="dialog" aria-modal="true" aria-label="处理提醒" hidden><button id="detailBack">返回提醒列表</button><iframe id="detailFrame" title="提醒操作"></iframe></section>
+<dialog id="imageDialog"><button id="imageClose" autofocus>关闭图片</button><img id="largeImage" alt="提醒图片大图"></dialog>
+<script src="tauri-bridge.js"></script><script src="single.js"></script></body></html>

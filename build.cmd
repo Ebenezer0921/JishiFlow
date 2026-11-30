@@ -11,7 +11,7 @@ if not defined VSDIR goto missing
 call "%VSDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
 if errorlevel 1 goto failed
 :build
-cargo test --release --locked --manifest-path "%~dp0src-tauri\Cargo.toml" --lib
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\test-windows.ps1"
 if errorlevel 1 goto failed
 cargo build --release --locked --manifest-path "%~dp0src-tauri\Cargo.toml"
 if errorlevel 1 goto failed
